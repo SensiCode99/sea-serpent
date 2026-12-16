@@ -206,6 +206,17 @@ var combo = 0, comboTimer = 0;
 var simTime = 0, acc = 0, stepMs = BASE_STEP;
 var eatAnim = 0, pulse = 0;
 var particles = [], floaters = [];
+// ambient motes — plankton / pier dust drifting through the water column.
+// Positions are normalized (0..1) so they survive canvas resizes.
+var motes = [];
+for (var mi = 0; mi < 26; mi++) {
+  motes.push({
+    x: Math.random(), y: Math.random(),
+    r: 0.9 + Math.random() * 1.9,
+    sp: 0.004 + Math.random() * 0.010,          // rise speed (fraction of board / s)
+    ph: Math.random() * Math.PI * 2
+  });
+}
 var newBest = false;
 var best = parseInt(lsGet('sea-serpent_best', '0'), 10) || 0;
 if (THEMES[themeKey].unlock > best) themeKey = 'pier';
@@ -401,7 +412,9 @@ function trkShowInitials(score, label) {
 }
 if (best > 0) hubWrite(best, fmtPts(best), 0); // seed the hub with any existing best
 
-/* ============ AUDIO — tiny original WebAudio blips ============
+/* ============ AUDIO — tiny original WebAudio blips + a generative
+   pier-at-night music loop (same scheduler pattern as Flair!:
+   lookahead step clock, pad/bass buses, everything synthesized).
    Lazy context (first user gesture only), everything wrapped:
    if audio is blocked or missing, the game plays on in silence. */
 var AU = (function () {
@@ -421,6 +434,138 @@ var AU = (function () {
     try { if (ctx.state === 'suspended') ctx.resume(); } catch (e) {}
     return true;
   }
+
+  /* ---------- generative music: one progression per arena ----------
+     Slow breathing pads, a soft root-and-fifth bass, and a sparse
+     echoing pluck melody whose notes are re-picked every cycle, so
+     the loop runs ~35 seconds and never repeats note-for-note —
+     long and varied, never a jingle on repeat. */
+  var musicBus = null, padFilter = null, bassFilter = null, echoIn = null;
+  var musicOn = false, schedTimer = null, mStep = 0, mNext = 0, mCycle = 0;
+  var STEP_DUR = 0.55;                    // one 8th-pulse ≈ 0.55s; a chord lasts 16 steps
+  var MUSIC_LEVEL = 0.85;
+  var PROGS = {
+    pier:  [ { pad: [57, 60, 64, 67], root: 45, fifth: 52 },   // Am7
+             { pad: [53, 57, 60, 65], root: 41, fifth: 48 },   // Fmaj7
+             { pad: [52, 55, 59, 60], root: 48, fifth: 55 },   // Cmaj7
+             { pad: [50, 55, 59, 64], root: 43, fifth: 50 } ], // G6
+    dunes: [ { pad: [55, 59, 62, 66], root: 43, fifth: 50 },   // Gmaj7
+             { pad: [50, 54, 57, 61], root: 38, fifth: 45 },   // Dmaj7
+             { pad: [52, 55, 59, 62], root: 40, fifth: 47 },   // Em7
+             { pad: [52, 57, 59, 64], root: 45, fifth: 52 } ], // Aadd9
+    reef:  [ { pad: [52, 55, 59, 62], root: 40, fifth: 47 },   // Em7
+             { pad: [48, 55, 59, 60], root: 36, fifth: 43 },   // Cmaj7
+             { pad: [47, 55, 59, 64], root: 43, fifth: 50 },   // G6
+             { pad: [47, 50, 53, 57], root: 35, fifth: 42 } ]  // Bm7b5 — the deep pull
+  };
+  function mf(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+  function ensureMusic() {
+    if (musicBus || !ctx) return;
+    try {
+      musicBus = ctx.createGain(); musicBus.gain.value = 0.0001; musicBus.connect(master);
+      padFilter = ctx.createBiquadFilter(); padFilter.type = 'lowpass';
+      padFilter.frequency.value = 720; padFilter.Q.value = 0.4; padFilter.connect(musicBus);
+      bassFilter = ctx.createBiquadFilter(); bassFilter.type = 'lowpass';
+      bassFilter.frequency.value = 300; bassFilter.Q.value = 0.4; bassFilter.connect(musicBus);
+      // a little watery echo for the pluck melody only
+      var delay = ctx.createDelay(1); delay.delayTime.value = 0.29;
+      var fb = ctx.createGain(); fb.gain.value = 0.32;
+      var wet = ctx.createGain(); wet.gain.value = 0.16;
+      echoIn = ctx.createGain(); echoIn.gain.value = 1;
+      echoIn.connect(delay); delay.connect(fb); fb.connect(delay);
+      delay.connect(wet); wet.connect(musicBus);
+    } catch (e) { musicBus = null; }
+  }
+  function padNote(midi, t, dur) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.034, t + 0.9);
+    g.gain.setValueAtTime(0.034, t + Math.max(0.9, dur - 0.8));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.5);
+    var o1 = ctx.createOscillator(); o1.type = 'triangle'; o1.frequency.value = mf(midi);
+    var o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = mf(midi); o2.detune.value = 5;
+    var g2 = ctx.createGain(); g2.gain.value = 0.5;
+    o1.connect(g); o2.connect(g2); g2.connect(g);
+    g.connect(padFilter);
+    o1.start(t); o2.start(t);
+    o1.stop(t + dur + 0.55); o2.stop(t + dur + 0.55);
+  }
+  function bassNote(midi, t, dur, peak) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(peak, t + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    var o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = mf(midi);
+    var o2 = ctx.createOscillator(); o2.type = 'triangle'; o2.frequency.value = mf(midi);
+    var g2 = ctx.createGain(); g2.gain.value = 0.3;
+    o.connect(g); o2.connect(g2); g2.connect(g);
+    g.connect(bassFilter);
+    o.start(t); o2.start(t);
+    o.stop(t + dur + 0.05); o2.stop(t + dur + 0.05);
+  }
+  function pluckNote(midi, t) {
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.05, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+    var o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = mf(midi);
+    var o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = mf(midi) * 2;
+    var g2 = ctx.createGain(); g2.gain.value = 0.18;
+    o.connect(g); o2.connect(g2); g2.connect(g);
+    g.connect(musicBus); g.connect(echoIn);
+    o.start(t); o2.start(t);
+    o.stop(t + 0.6); o2.stop(t + 0.6);
+  }
+  // tiny deterministic picker — same cycle always breathes the same way,
+  // next cycle breathes differently (no Math.random in the music path)
+  function pick(seed) { var x = Math.sin(seed * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+  function scheduleStep(s, t) {
+    var prog = PROGS[themeKey] || PROGS.pier;
+    var bar = Math.floor(s / 8), inBar = s % 8;
+    var chord = prog[Math.floor(bar / 2) % 4];
+    if (s % 16 === 0) {
+      for (var i = 0; i < chord.pad.length; i++) padNote(chord.pad[i], t, STEP_DUR * 16);
+      bassNote(chord.root, t, STEP_DUR * 7, 0.105);
+    }
+    if (s % 16 === 8) bassNote(chord.fifth, t, STEP_DUR * 5, 0.07);
+    // sparse pluck melody on a few pulses per bar, re-picked each cycle
+    var seed = mCycle * 61 + bar * 7 + inBar;
+    if ((inBar === 0 || inBar === 3 || inBar === 4 || inBar === 6) && pick(seed) > 0.42) {
+      var tones = chord.pad;
+      var note = tones[Math.floor(pick(seed + 1) * tones.length)] + 12;
+      if (pick(seed + 2) > 0.86) note += 12;   // the odd firefly sparkle, an octave up
+      pluckNote(note, t);
+    }
+  }
+  function mTick() {
+    if (!ctx) return;
+    if (!musicOn || muted || ctx.state !== 'running') {
+      mNext = Math.max(mNext, ctx.currentTime + 0.06);   // park just ahead of the clock
+      return;
+    }
+    if (mNext < ctx.currentTime - 0.1) mNext = ctx.currentTime + 0.05;
+    while (mNext < ctx.currentTime + 0.18) {
+      try { scheduleStep(mStep, mNext); } catch (e) { /* skip a step, keep drifting */ }
+      mNext += STEP_DUR;
+      mStep++;
+      if (mStep >= 64) { mStep = 0; mCycle++; }   // 64 steps ≈ 35s per full progression
+    }
+  }
+  function startMusic() {
+    if (!ensure()) return;
+    ensureMusic();
+    if (!musicBus) return;
+    musicOn = true;
+    try {
+      musicBus.gain.cancelScheduledValues(ctx.currentTime);
+      musicBus.gain.setTargetAtTime(muted ? 0.0001 : MUSIC_LEVEL, ctx.currentTime, 0.6);
+    } catch (e) {}
+    if (!schedTimer) {
+      mStep = 0; mCycle = 0;
+      mNext = ctx.currentTime + 0.08;
+      schedTimer = setInterval(mTick, 90);
+    }
+  }
   function tone(f0, f1, dur, type, vol, delay) {
     if (muted || !ensure()) return;
     try {
@@ -438,8 +583,15 @@ var AU = (function () {
   }
   return {
     get muted() { return muted; },
-    toggle: function () { muted = !muted; lsSet('sea-serpent_muted', muted ? '1' : '0'); return muted; },
-    unlock: function () { if (!muted) ensure(); },
+    toggle: function () {
+      muted = !muted; lsSet('sea-serpent_muted', muted ? '1' : '0');
+      if (ctx && musicBus) {
+        try { musicBus.gain.setTargetAtTime(muted ? 0.0001 : MUSIC_LEVEL, ctx.currentTime, 0.25); } catch (e) {}
+      }
+      return muted;
+    },
+    unlock: function () { if (!muted) startMusic(); },
+    startMusic: startMusic,
     eat: function (mult) { tone(500 + mult * 60, 900 + mult * 60, 0.09, 'sine', 0.16); },
     bonus: function () { tone(660, 660, 0.08, 'triangle', 0.16); tone(880, 880, 0.08, 'triangle', 0.16, 0.07); tone(1180, 1180, 0.12, 'triangle', 0.15, 0.14); },
     die: function () { tone(320, 55, 0.45, 'sawtooth', 0.08); tone(210, 40, 0.5, 'square', 0.05, 0.03); },
@@ -492,6 +644,16 @@ function updateFx(dt) {
     var f = floaters[j];
     f.life -= dt; f.y -= dt * 0.028;
     if (f.life <= 0) floaters.splice(j, 1);
+  }
+  // motes rise and sway, wrapping at the edges — always alive, menu too
+  var secs = dt / 1000;
+  for (var m = 0; m < motes.length; m++) {
+    var mo = motes[m];
+    mo.y -= mo.sp * secs;
+    mo.x += Math.sin(simTime / 2400 + mo.ph) * 0.0035 * secs;
+    if (mo.y < -0.02) { mo.y = 1.02; mo.x = Math.random(); }
+    if (mo.x < -0.02) mo.x = 1.02;
+    if (mo.x > 1.02) mo.x = -0.02;
   }
 }
 
@@ -754,6 +916,25 @@ function render(t) {
   for (var gx = 1; gx < COLS; gx++) for (var gy = 1; gy < ROWS; gy++) {
     ctx.beginPath(); ctx.arc(gx * cell, gy * cell, 1.1, 0, Math.PI * 2); ctx.fill();
   }
+  // slow light shimmer — pier light moving on the water, two soft
+  // drifts crossing the board on long sine paths (very low alpha)
+  for (var sh = 0; sh < 2; sh++) {
+    var shx = W * (0.5 + 0.38 * Math.sin(simTime / (9000 + sh * 3700) + sh * 2.4));
+    var shy = H * (0.30 + 0.30 * sh + 0.06 * Math.sin(simTime / 7000 + sh * 1.3));
+    var shg = ctx.createRadialGradient(shx, shy, 0, shx, shy, W * 0.42);
+    shg.addColorStop(0, 'rgba(255,205,130,0.045)');
+    shg.addColorStop(1, 'rgba(255,205,130,0)');
+    ctx.fillStyle = shg;
+    ctx.fillRect(0, 0, W, H);
+  }
+  // ambient motes — drifting plankton catching the light
+  ctx.fillStyle = th.accent;
+  for (i = 0; i < motes.length; i++) {
+    var mo2 = motes[i];
+    ctx.globalAlpha = 0.10 + 0.09 * (0.5 + 0.5 * Math.sin(simTime / 900 + mo2.ph));
+    ctx.beginPath(); ctx.arc(mo2.x * W, mo2.y * H, mo2.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
   // bonus pulse wash
   if (pulse > 0) {
     var pg = ctx.createRadialGradient(W / 2, H / 2, H * 0.1, W / 2, H / 2, H * 0.72);

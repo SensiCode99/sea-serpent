@@ -57,6 +57,15 @@ both corners cleanly. 180° turns are ignored, never punished.
   gentle, no strobing, easy on the eyes.
 - Sound is 100% synthesized WebAudio — tiny eat blips, a bonus
   arpeggio, a NEW BEST jingle. No audio files, nothing bass-heavy.
+- Music is a **generative pier-at-night loop**, synthesized live the
+  same way: breathing chord pads and a soft root-and-fifth bass run
+  through a four-chord progression unique to each arena (Midnight
+  Pier drifts in A minor, Sunset Dunes warms up in D major, Deep
+  Reef sinks into E minor), while a sparse echoing pluck melody is
+  re-picked every ~35-second cycle so it never repeats note-for-note.
+  The water itself is alive too — plankton motes drift up through
+  the light and the pier-light shimmer moves slowly across the
+  board. **M** / 🔊 mutes music and sound together.
 - Plays and times are counted anonymously — no accounts, no tracking.
   Leaderboard names are typed in by the players themselves.
 - Works on desktop and mobile (swipe + D-pad, responsive canvas), and
